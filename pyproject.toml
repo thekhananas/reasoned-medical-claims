@@ -1,0 +1,17 @@
+[project]
+name = "reasoned-medical-claims"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { email = "chilloutwithanas@gmail.com" }
+]
+requires-python = ">=3.12.3"
+dependencies = []
+
+[project.scripts]
+reasoned-medical-claims = "reasoned_medical_claims:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
