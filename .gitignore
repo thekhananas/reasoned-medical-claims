@@ -1,32 +1,29 @@
 # Python-generated files
 __pycache__/
 *.py[oc]
+*.py[cod]
 build/
 dist/
 wheels/
 *.egg-info
-
-.venv/
-__pycache__/
-*.py[cod]
 .ruff_cache/
 .pytest_cache/
 .ipynb_checkpoints/
 
 # Virtual environments
-.venv
+.venv/
 
+# Local data and notes
 data/
 notes-docs/
+artifacts/
+*.zip
+*.pdf
+*.textClipping
 
 # OS & local secrets
 .DS_Store
 .env
 .env.*
 .envrc
-
-data/
-artifacts/
-*.zip
-*.pdf
-*.textClipping
+.claude/settings.local.json
