@@ -19,6 +19,7 @@ notes-docs/
 artifacts/
 *.zip
 *.pdf
+!reports/figures/*.pdf
 *.textClipping
 
 # OS & local secrets
