@@ -40,13 +40,13 @@ def timely_limit(payer: str, dos: pd.Timestamp) -> float:
 def required_modifier(payer: str, service: str, dos: pd.Timestamp) -> str | None:
     if payer != "PY02" or service != "T1019":
         return None
-    if dos >= PY02_WEEKEND_DOS and dos.dayofweek >= 5:
+    if dos >= PY02_WEEKEND_DOS and dos.day_of_week >= 5:
         return "U3"
     return "U2"
 
 
 def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
-                   prior: pd.DataFrame | None = None) -> pd.DataFrame:
+                   prior: pd.DataFrame | None = None, tie_ascending: bool = True) -> pd.DataFrame:
     """`prior` = other claims on the same timeline (with `status`), used to seed
     auth drawdown / daily totals / duplicates. NOTE: claims_history and
     claims_to_check interleave in submitted_date, so scoring either file needs
@@ -93,7 +93,9 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
     # --- stateful flags, processed in submission order
     hist = prior.assign(_prior=True) if prior is not None else df.iloc[0:0].assign(_prior=True)
     seq = pd.concat([hist, df.assign(_prior=False)], ignore_index=True)
-    seq = seq.sort_values(["submitted_date", "claim_id"], kind="stable").reset_index(drop=True)
+    # Same-day ties break on claim_id. `tie_ascending=False` reverses that, for the tie audit.
+    seq = seq.sort_values(["submitted_date", "claim_id"], ascending=[True, tie_ascending],
+                          kind="stable").reset_index(drop=True)
     units_auth = dict(zip(auth.auth_id, auth.units_authorized))
     auth_used: dict[str, int] = {}
     day_paid: dict[tuple, int] = {}
@@ -106,10 +108,13 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
         total = units_auth.get(r.auth_id)
         rem_before.append(np.nan if total is None else total - auth_used.get(r.auth_id, 0))
         day_before.append(day_paid.get(dkey, 0))
-        dup.append(r.frequency_code == 1 and key in seen)
+        # A corrected claim (frequency 7) naming the claim it replaces is not a
+        # duplicate (billing_basics.md). Anything else repeating the key is.
+        is_correction = r.frequency_code == 7 and pd.notna(r.original_claim_id) and str(r.original_claim_id) != ""
+        dup.append(key in seen and not is_correction)
         seen.add(key)
-        # Known outcome -> use it. Unsubmitted claim -> assume paid (optimistic
-        # drawdown; the rule engine should refine this once it predicts denials).
+        # Known outcome -> use it. No status -> assume paid; timeline.score_timeline
+        # passes predicted statuses for unsubmitted claims.
         status = getattr(r, "status", None) if has_status else None
         paid = status == "paid" if isinstance(status, str) else True
         if paid:
@@ -120,6 +125,9 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
     seq["day_paid_units_before"] = day_before
     seq["flag_D05"] = dup
     out = seq[~seq["_prior"]].drop(columns="_prior")
+    # Flags come back as object dtype when `prior` lacks them; ~ on a Python bool is -2, so cast first.
+    for col in [c for c in out.columns if c.startswith("flag_")]:
+        out[col] = out[col].astype(bool)
     out["flag_D02"] = out["auth_remaining_before"].notna() & ~out["flag_D08"] & \
         (out["units"] > out["auth_remaining_before"].astype(float))
     out["flag_D06"] = (out["payer"] == "PY02") & (out["day_paid_units_before"] + out["units"] > PY02_DAILY_MAX)

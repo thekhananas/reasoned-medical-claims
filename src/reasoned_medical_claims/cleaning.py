@@ -75,7 +75,7 @@ def clean_claims(raw: pd.DataFrame) -> pd.DataFrame:
         df["label"] = df["denial_code"].fillna("PAID")
     df["days_to_submit"] = (df["submitted_date"] - df["date_of_service"]).dt.days
     df["implied_rate"] = (df["billed_amount"] / df["units"]).round(2)
-    df["dos_weekday"] = df["date_of_service"].dt.dayofweek  # 5,6 = weekend
+    df["dos_weekday"] = df["date_of_service"].dt.day_of_week  # 5,6 = weekend
     return df.reset_index(drop=True)
 
 
