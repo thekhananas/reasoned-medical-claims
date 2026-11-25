@@ -569,7 +569,7 @@ for k, (nm, c, h) in enumerate([("History only", OI["sky"], "////"), ("History +
     xs = np.arange(3) + (k - 0.5) * 0.36
     bar_ci(ax, xs, sub.k.values, sub.n.values, width=0.34, color=c, hatch=h, label=f"Timeline: {nm.lower()}")
     for x, kk, nn, fp in zip(xs, sub.k, sub.n, sub.fp):
-        ax.text(x, 4, f"{kk}/{nn}\n{fp} false\nalarms", ha="center", va="bottom", fontsize=5.5,
+        ax.text(x, 4, f"{kk}/{nn}\n{fp} false\nalarm{'' if fp == 1 else 's'}", ha="center", va="bottom", fontsize=5.5,
                 color="white" if c == C_HIST else "black",
                 bbox=None if c == C_HIST else dict(facecolor="white", edgecolor="none", pad=0.4))
 ax.set_xticks(range(3), ["D02 (auth\nremaining)", "D05\n(duplicate)", "D06\n(daily max)"])
