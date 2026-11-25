@@ -16,6 +16,7 @@ import pandas as pd
 from reasoned_medical_claims.cleaning import DATA_DIR, load_all
 from reasoned_medical_claims.precedence import derive_order, waterfall
 from reasoned_medical_claims.rule_features import build_features
+from reasoned_medical_claims.timeline import score_timeline
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "reports" / "eda_report.md"
@@ -47,13 +48,14 @@ d = load_all()
 H, T, A, E = d["history"], d["to_check"], d["auth"], d["evv"]
 raw_h, raw_t = raw("claims_history"), raw("claims_to_check")
 
-# One timeline: claims_unsubmitted file interleaves with history in submitted_date.
-timeline = pd.concat([H, T.assign(status="paid", label="UNKNOWN")], ignore_index=True)
-F_all = build_features(timeline, A, E)
-F = F_all[F_all.claim_id.isin(H.claim_id)].copy()
-FT = F_all[F_all.claim_id.isin(T.claim_id)].copy()
-# Same history features computed WITHOUT the unsubmitted file claims, for comparison.
+# One timeline: the unsubmitted claims interleave with history in submitted_date.
+# Repeated passes: unsubmitted claims predicted denied don't use up units.
+TL = score_timeline(H, T, A, E)
+F, FT = TL.history.copy(), TL.to_check.copy()
+# For comparison: history alone, and one pass that assumes every unsubmitted claim pays.
 F_iso = build_features(H, A, E)
+_once = build_features(pd.concat([H, T.assign(status="paid", label="UNKNOWN")], ignore_index=True), A, E)
+F_once = _once[_once.claim_id.isin(H.claim_id)].copy()
 F["n_flags"] = F[FLAGS].sum(axis=1)
 denied = F[F.label != "PAID"]
 
@@ -259,7 +261,7 @@ w("**Figure 6. PY03 denies claims that are not billed in whole hours, starting J
 w()
 w("![fig07_stateful_and_modifier_rules](figures/fig07_stateful_and_modifier_rules.png)")
 w()
-w("**Figure 7. Two limits act across claims: PY02's daily cap and the authorization balance.** Panel A shows that PY02 denies claims once a member's day goes above 32 units. Panel B shows that claims asking for more units than the authorization has left are almost always denied. Panel C shows that checking both claim files together catches all 65 authorization denials, at the cost of 3 paid claims wrongly flagged. Panel D shows that PY02 denies a claim billed with the wrong modifier, while claims billed correctly are not denied.")
+w("**Figure 7. Two limits act across claims: PY02's daily cap and the authorization balance.** Panel A shows that PY02 denies claims once a member's day goes above 32 units. Panel B shows that claims asking for more units than the authorization has left are almost always denied. Panel C shows that checking both claim files together, and letting only claims predicted to be paid use up units, catches all 65 authorization denials with one paid claim wrongly flagged. Panel D shows that PY02 denies a claim billed with the wrong modifier, while claims billed correctly are not denied.")
 w()
 w("### 3a. Flag × actual outcome (history, full timeline)")
 w()
@@ -273,9 +275,13 @@ explainable = denied.label.isin(CODES)
 paid = F[F.label == "PAID"]
 w(f"- **{own.sum()} of {len(denied)} denials ({own.mean():.1%}) have their own rule flag firing.** "
   f"Excluding D99, it's {own[explainable].mean():.1%} ({own[explainable].sum()}/{explainable.sum()}).")
-w(f"- **Paid claims with any flag: {int((paid[FLAGS].sum(axis=1) > 0).sum())} of {len(paid)}.** "
-  "The rules are near-perfectly precise; those few are D02 cases where an unsubmitted claim was "
-  "optimistically assumed to be paid when working out the running balance.")
+flagged_paid = paid[paid[FLAGS].sum(axis=1) > 0]
+w(f"- **Paid claims with any flag: {len(flagged_paid)} of {len(paid)}.** "
+  + ("The rules almost never flag a claim the payer paid. The exception is "
+     + ", ".join(flagged_paid.claim_id) + ", flagged D02: an earlier unsubmitted claim on the same "
+     "authorization passes every rule, so we count its units, yet the payer still paid this claim. "
+     "That earlier claim was most likely denied for a reason the data doesn't show (as with D99)."
+     if len(flagged_paid) else "The rules never flag a claim the payer paid."))
 w(f"- **D99 is the only unexplained code:** {int((F.label=='D99').sum())} claims, "
   f"{int((F[F.label=='D99'].n_flags==0).sum())} with no flag at all. Remarks are only "
   "'Denied - contact payer' / 'Under review - see payer correspondence'.")
@@ -297,7 +303,8 @@ w("### 3b. Effect of treating the two claim files as one timeline")
 w()
 cmp = []
 for c in ["D02", "D05", "D06"]:
-    for nm, ff in [("history alone", F_iso), ("history + unsubmitted file", F)]:
+    for nm, ff in [("history alone", F_iso), ("both files, one pass (all unsubmitted assumed paid)", F_once),
+                   (f"both files, repeated passes ({TL.passes})", F)]:
         lab = ff["label"]
         tp = int((ff[f"flag_{c}"] & (lab == c)).sum())
         fp = int((ff[f"flag_{c}"] & (lab == "PAID")).sum())
@@ -307,6 +314,22 @@ inter = (T.submitted_date < H.submitted_date.max()).mean()
 w(f"- {inter:.0%} of 'unsubmitted' claims have a submitted_date before the last historical submission, "
   f"and {T.auth_id.isin(H.auth_id).mean():.0%} share an authorization with history. Authorization balances and daily "
   "totals and duplicate checks must run over **both files merged in submitted_date order**.")
+w("- Unsubmitted claims have no outcome yet, so the first pass assumes they are all paid. "
+  "That overcounts units: a claim the rules expect to be denied uses none. The repeated passes "
+  "predict each unsubmitted claim, let only predicted-paid claims use units, and repeat until the "
+  f"predictions stop changing ({TL.passes} passes). That removes "
+  f"{int((F_once.flag_D02 & (F_once.label == 'PAID')).sum()) - int((F.flag_D02 & (F.label == 'PAID')).sum())} "
+  "of the paid claims wrongly flagged D02.")
+_both = pd.concat([H, T], ignore_index=True)
+_ties = _both[_both.auth_id.notna()].groupby(["auth_id", "submitted_date"]).filter(lambda g: len(g) > 1)
+_rev = score_timeline(H, T, A, E, tie_ascending=False)
+_chg = sum(int((a_.set_index("claim_id")[c] != b_.set_index("claim_id")[c].reindex(a_.claim_id).values).sum())
+           for a_, b_ in [(F, _rev.history), (FT, _rev.to_check)] for c in ["flag_D02", "flag_D06"]) + \
+    int((FT.set_index("claim_id").rule_pred != _rev.to_check.set_index("claim_id").rule_pred.reindex(FT.claim_id).values).sum())
+w(f"- **Same-day ties.** Claims submitted on the same day are processed in claim-ID order. "
+  f"{_ties.groupby(['auth_id', 'submitted_date']).ngroups} same-day groups share an authorization "
+  f"({len(_ties)} claims); none share a PY02 member-day. Reversing the claim-ID order changes "
+  f"{_chg} D02/D06 flags or predictions, so the results do not depend on how ties are broken.")
 w()
 
 # ------------------------------------------------------------ CHECK 4
@@ -361,7 +384,7 @@ F["rule_pred"] = [waterfall(r, orders[r.payer]) for _, r in F.iterrows()]
 acc = (F.rule_pred == F.label).mean()
 acc_no99 = (F.rule_pred == F.label)[F.label != "D99"].mean()
 w(f"- Applying each payer's priority order to all history: **exact-code accuracy {acc:.1%}** overall, "
-  f"{acc_no99:.1%} excluding D99. Paid/denied accuracy "
+  f"{acc_no99:.2%} excluding D99. Paid/denied accuracy "
   f"{((F.rule_pred=='PAID') == (F.label=='PAID')).mean():.1%}.")
 cut = F.submitted_date.quantile(0.8)
 tr, te = F[F.submitted_date <= cut], F[F.submitted_date > cut]
@@ -370,7 +393,7 @@ te_pred = [waterfall(r, ho[r.payer]) for _, r in te.iterrows()]
 te_acc = (pd.Series(te_pred, index=te.index) == te.label)
 w(f"- **Newest-20% test** (priority orders learned on the oldest 80% by submitted_date, scored on the newest 20%, "
   f"n={len(te)}, submitted after {cut:%Y-%m-%d}): exact-code accuracy {te_acc.mean():.1%}, "
-  f"{te_acc[te.label != 'D99'].mean():.1%} excluding D99. Caveat: some per-payer orderings rest on 2–6 "
+  f"{te_acc[te.label != 'D99'].mean():.2%} excluding D99. Caveat: some per-payer orderings rest on 2–6 "
   "examples (e.g. PY03 D07 vs D09), so treat them as hypotheses to confirm with the payer.")
 w()
 cm = pd.crosstab(F.label, F.rule_pred, rownames=["actual"], colnames=["rules"])
@@ -381,8 +404,11 @@ w("**Figure 10. The rules reproduce the payer's exact code on 98% of history.** 
 w()
 w("- Common to all payers: no EVV (D01) is checked early and units > EVV (D09) beats timely "
   "filing (D03). PY03 checks authorization (D07/D08) and its contract rule (D10) before EVV units; "
-  "PY01/PY02 check EVV units before authorization. Remaining misses are mostly where the "
-  "authorization-balance estimate for D02 is off by one claim, which is expected because unsubmitted claims are assumed paid.")
+  "PY01/PY02 check EVV units before authorization.")
+_miss = F[(F.rule_pred != F.label) & (F.label != "D99")]
+w(f"- Apart from D99, the rules miss {len(_miss)} claim{'' if len(_miss) == 1 else 's'}"
+  + (": " + ", ".join(f"{r.claim_id} (actual {r.label}, predicted {r.rule_pred})" for r in _miss.itertuples())
+     + ", explained in section 3a." if len(_miss) else "."))
 w()
 
 # ------------------------------------------------------------ CHECK 5
@@ -440,7 +466,7 @@ w(f"- unsubmitted file service date runs to {T.date_of_service.max():%Y-%m-%d}; 
   "matters only for service date, not submission.")
 FT["rule_pred"] = [waterfall(r, orders[r.payer]) for _, r in FT.iterrows()]
 w()
-w("Rule-engine preview on the unsubmitted claims (first pass; it assumes earlier unsubmitted claims are paid):")
+w(f"Rule-engine prediction for the unsubmitted claims ({TL.passes} repeated passes; claims predicted denied use no units):")
 w()
 table(FT.rule_pred.value_counts().rename("claims").to_frame().T)
 w(f"Predicted denial rate {(FT.rule_pred!='PAID').mean():.1%} vs {(H.label!='PAID').mean():.1%} in history "
@@ -450,8 +476,8 @@ w()
 # ------------------------------------------------------------ summary
 w("## 6. What this means for the architecture")
 w()
-w(f"1. **Rules first, not ML first.** The manual rules + one data-mined contract rule reproduce the payer's "
-  f"exact code on {acc:.1%} of history and {acc_no99:.1%} once D99 is excluded. Every non-D99 code is "
+w(f"1. **Rules first, machine learning second.** The manual rules + one data-mined contract rule reproduce the payer's "
+  f"exact code on {acc:.1%} of history and {acc_no99:.2%} once D99 is excluded. Every non-D99 code is "
   "deterministic. A 90/10 rules-versus-machine-learning split is if anything generous to ML.")
 w(f"2. **No oversampling and no two-stage machine-learning model for the codes.** Classes aren't rare (min 27) and they're fully "
   "explained by rules, so oversampling would only teach a model to imitate the rule engine badly. "
@@ -463,8 +489,9 @@ w("3. **Waterfall order is empirical and payer-specific** (section 4): store one
   "payer next to its compiled rules, not one global hierarchy.")
 w("4. **The rule engine must track running totals on one merged timeline** (history + unsubmitted file sorted by "
   "submitted_date) for D02, D05 and D06. Scoring the unsubmitted claims on their own misses the units already used by claims "
-  "submitted in between. Unsubmitted claims that the engine itself denies should not draw down auth "
-  "or daily units, which needs an iterative pass.")
+  "submitted in between. Unsubmitted claims the engine predicts as denied must not use up authorization "
+  f"or daily units, so scoring repeats until predictions stop changing ({TL.passes} passes here; "
+  "`timeline.score_timeline`).")
 w("5. **The rule compiler needs a 'learned rules' channel** next to the .md parser: PY03 amendment 3 "
   "lives only in remarks (manual 9.5 just says contract terms may apply). Mining denial remarks for "
   "unexplained clusters is how future undocumented payer rules will be caught, with a human approving "

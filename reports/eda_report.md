@@ -1,6 +1,6 @@
 # Claims data pack: cleaning and exploratory data analysis
 
-_Generated 2026-11-27 02:24 by `scripts/eda_checks.py`; figures by `scripts/eda_figures.py` (run after this script; PDF versions alongside each PNG). Cleaning in `src/reasoned_medical_claims/cleaning.py`, rule features in `src/reasoned_medical_claims/rule_features.py`._
+_Generated 2026-11-27 03:04 by `scripts/eda_checks.py`; figures by `scripts/eda_figures.py` (run after this script; PDF versions alongside each PNG). Cleaning in `src/reasoned_medical_claims/cleaning.py`, rule features in `src/reasoned_medical_claims/rule_features.py`._
 
 ## Terms and abbreviations
 
@@ -180,7 +180,7 @@ Each `flag_Dxx` is the plain reading of the payer manual/bulletin rule for that 
 
 ![fig07_stateful_and_modifier_rules](figures/fig07_stateful_and_modifier_rules.png)
 
-**Figure 7. Two limits act across claims: PY02's daily cap and the authorization balance.** Panel A shows that PY02 denies claims once a member's day goes above 32 units. Panel B shows that claims asking for more units than the authorization has left are almost always denied. Panel C shows that checking both claim files together catches all 65 authorization denials, at the cost of 3 paid claims wrongly flagged. Panel D shows that PY02 denies a claim billed with the wrong modifier, while claims billed correctly are not denied.
+**Figure 7. Two limits act across claims: PY02's daily cap and the authorization balance.** Panel A shows that PY02 denies claims once a member's day goes above 32 units. Panel B shows that claims asking for more units than the authorization has left are almost always denied. Panel C shows that checking both claim files together, and letting only claims predicted to be paid use up units, catches all 65 authorization denials with one paid claim wrongly flagged. Panel D shows that PY02 denies a claim billed with the wrong modifier, while claims billed correctly are not denied.
 
 ### 3a. Flag × actual outcome (history, full timeline)
 
@@ -188,7 +188,7 @@ Each `flag_Dxx` is the plain reading of the payer manual/bulletin rule for that 
 |:--------|------:|------:|------:|------:|------:|------:|------:|------:|------:|------:|-----:|:-----------------|
 | D01     |   181 |     3 |    13 |     2 |     0 |     5 |     4 |     4 |     0 |     3 |  181 | 100%             |
 | D02     |     0 |    65 |    11 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |   65 | 100%             |
-| D03     |     0 |     1 |   218 |     0 |     1 |     0 |     0 |     0 |     0 |     0 |  218 | 100%             |
+| D03     |     0 |     0 |   218 |     0 |     1 |     0 |     0 |     0 |     0 |     0 |  218 | 100%             |
 | D04     |     0 |     0 |     0 |    37 |     0 |     4 |     0 |     0 |     0 |     0 |   37 | 100%             |
 | D05     |     0 |     0 |     0 |     0 |    27 |     4 |     0 |     0 |     0 |     0 |   27 | 100%             |
 | D06     |     0 |     2 |     0 |     0 |     0 |    79 |     0 |     0 |     0 |     0 |   79 | 100%             |
@@ -197,10 +197,10 @@ Each `flag_Dxx` is the plain reading of the payer manual/bulletin rule for that 
 | D09     |     0 |     8 |    24 |     2 |     1 |    10 |     5 |     6 |   239 |     0 |  239 | 100%             |
 | D10     |     0 |     2 |     0 |     0 |     1 |     0 |     0 |     0 |    16 |    47 |   47 | 100%             |
 | D99     |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |   61 |                  |
-| PAID    |     0 |     3 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 | 2731 |                  |
+| PAID    |     0 |     1 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 | 2731 |                  |
 
 - **1038 of 1099 denials (94.4%) have their own rule flag firing.** Excluding D99, it's 100.0% (1038/1038).
-- **Paid claims with any flag: 3 of 2731.** The rules are near-perfectly precise; those few are D02 cases where an unsubmitted claim was optimistically assumed to be paid when working out the running balance.
+- **Paid claims with any flag: 1 of 2731.** The rules almost never flag a claim the payer paid. The exception is C012372, flagged D02: an earlier unsubmitted claim on the same authorization passes every rule, so we count its units, yet the payer still paid this claim. That earlier claim was most likely denied for a reason the data doesn't show (as with D99).
 - **D99 is the only unexplained code:** 61 claims, 61 with no flag at all. Remarks are only 'Denied - contact payer' / 'Under review - see payer correspondence'.
   D99 rate is flat at ~1.6% across payer / service / month (range 0.9%–2.0%), and EVV status, days to submit and units show no pattern. It looks like random manual review: **irreducible noise** that no model can predict from these columns.
 
@@ -213,16 +213,21 @@ See Figure 7C.
 
 ### 3b. Effect of treating the two claim files as one timeline
 
-| code   | timeline                   | recall (own code)   |   flags on PAID |
-|:-------|:---------------------------|:--------------------|----------------:|
-| D02    | history alone              | 53/65               |               0 |
-| D02    | history + unsubmitted file | 65/65               |               3 |
-| D05    | history alone              | 27/27               |               0 |
-| D05    | history + unsubmitted file | 27/27               |               0 |
-| D06    | history alone              | 79/79               |               0 |
-| D06    | history + unsubmitted file | 79/79               |               0 |
+| code   | timeline                                            | recall (own code)   |   flags on PAID |
+|:-------|:----------------------------------------------------|:--------------------|----------------:|
+| D02    | history alone                                       | 53/65               |               0 |
+| D02    | both files, one pass (all unsubmitted assumed paid) | 65/65               |               3 |
+| D02    | both files, repeated passes (3)                     | 65/65               |               1 |
+| D05    | history alone                                       | 27/27               |               0 |
+| D05    | both files, one pass (all unsubmitted assumed paid) | 27/27               |               0 |
+| D05    | both files, repeated passes (3)                     | 27/27               |               0 |
+| D06    | history alone                                       | 79/79               |               0 |
+| D06    | both files, one pass (all unsubmitted assumed paid) | 79/79               |               0 |
+| D06    | both files, repeated passes (3)                     | 79/79               |               0 |
 
 - 99% of 'unsubmitted' claims have a submitted_date before the last historical submission, and 96% share an authorization with history. Authorization balances and daily totals and duplicate checks must run over **both files merged in submitted_date order**.
+- Unsubmitted claims have no outcome yet, so the first pass assumes they are all paid. That overcounts units: a claim the rules expect to be denied uses none. The repeated passes predict each unsubmitted claim, let only predicted-paid claims use units, and repeat until the predictions stop changing (3 passes). That removes 2 of the paid claims wrongly flagged D02.
+- **Same-day ties.** Claims submitted on the same day are processed in claim-ID order. 125 same-day groups share an authorization (251 claims); none share a PY02 member-day. Reversing the claim-ID order changes 0 D02/D06 flags or predictions, so the results do not depend on how ties are broken.
 
 ## 4. Precedence order (claims breaking several rules)
 
@@ -230,7 +235,7 @@ See Figure 7C.
 
 **Figure 9. When two rules break at once, the payer picks one code, and the choice depends on the payer.** Panel A shows which rules tend to fire together, and B shows which code the payer reported in each case. Panel C shows that for claims breaking both an authorization rule and the EVV-units rule, PY01 and PY02 report the EVV code, while PY03 reports the authorization code. Counts are small, 2 to 6 per bar.
 
-143 denied claims fire 2+ flags. For each pair of flags that co-fire, which code did the payer report?
+142 denied claims fire 2+ flags. For each pair of flags that co-fire, which code did the payer report?
 
 | A   | B   |   A reported |   B reported | winner   |
 |:----|:----|-------------:|-------------:|:---------|
@@ -241,7 +246,7 @@ See Figure 7C.
 | D01 | D07 |            4 |            0 | D01      |
 | D01 | D08 |            4 |            0 | D01      |
 | D01 | D10 |            3 |            0 | D01      |
-| D02 | D03 |           11 |            1 | D02      |
+| D02 | D03 |           11 |            0 | D02      |
 | D02 | D06 |            0 |            2 | D06      |
 | D02 | D09 |            0 |            8 | D09      |
 | D02 | D10 |            0 |            2 | D10      |
@@ -262,7 +267,7 @@ See Figure 7C.
 | D08 | D09 |            2 |            6 | D09      |
 | D09 | D10 |            0 |           16 | D10      |
 
-- Pairs with mixed winners: 3. D02 vs D03 (11:1); D07 vs D09 (3:5); D08 vs D09 (2:6)
+- Pairs with mixed winners: 2. D07 vs D09 (3:5); D08 vs D09 (2:6)
 - A single global order is **cyclic** (D02 → D03 → D05 → D06 → D02), because some pairs flip by payer:
 
 | pair       | payer   | reported            |
@@ -274,24 +279,24 @@ See Figure 7C.
 | D08 vs D09 | PY03    | D08×2               |
 | D03 vs D09 | PY01    | D09×20              |
 | D03 vs D09 | PY03    | D09×4, D07×1        |
-| D02 vs D03 | PY01    | D02×7, D09×1, D03×1 |
+| D02 vs D03 | PY01    | D02×7, D09×1        |
 | D02 vs D03 | PY03    | D02×4, D09×1, D01×1 |
 | D09 vs D10 | PY03    | D10×16, D07×1       |
 
 - **Priority order per payer** (codes ranked by head-to-head wins, then adjusted to match the most claims on that payer's multi-flag denials; codes a payer never applies are listed but can't fire):
 
-  - **PY01:** D09 → D01 → D02 → D04 → D06 → D07 → D10 → D08 → D03 → D05  (60/61 multi-flag denials reproduced)
+  - **PY01:** D09 → D01 → D02 → D04 → D06 → D07 → D10 → D08 → D03 → D05  (60/60 multi-flag denials reproduced)
   - **PY02:** D09 → D01 → D05 → D03 → D04 → D08 → D10 → D07 → D06 → D02  (38/38 multi-flag denials reproduced)
   - **PY03:** D01 → D07 → D10 → D08 → D04 → D06 → D05 → D09 → D02 → D03  (44/44 multi-flag denials reproduced)
 
-- Applying each payer's priority order to all history: **exact-code accuracy 98.3%** overall, 99.9% excluding D99. Paid/denied accuracy 98.3%.
-- **Newest-20% test** (priority orders learned on the oldest 80% by submitted_date, scored on the newest 20%, n=763, submitted after 2026-10-13): exact-code accuracy 98.6%, 99.5% excluding D99. Caveat: some per-payer orderings rest on 2–6 examples (e.g. PY03 D07 vs D09), so treat them as hypotheses to confirm with the payer.
+- Applying each payer's priority order to all history: **exact-code accuracy 98.4%** overall, 99.97% excluding D99. Paid/denied accuracy 98.4%.
+- **Newest-20% test** (priority orders learned on the oldest 80% by submitted_date, scored on the newest 20%, n=763, submitted after 2026-10-13): exact-code accuracy 99.0%, 99.87% excluding D99. Caveat: some per-payer orderings rest on 2–6 examples (e.g. PY03 D07 vs D09), so treat them as hypotheses to confirm with the payer.
 
 | actual   |   D01 |   D02 |   D03 |   D04 |   D05 |   D06 |   D07 |   D08 |   D09 |   D10 |   PAID |
 |:---------|------:|------:|------:|------:|------:|------:|------:|------:|------:|------:|-------:|
 | D01      |   181 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |      0 |
 | D02      |     0 |    65 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |      0 |
-| D03      |     0 |     1 |   217 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |      0 |
+| D03      |     0 |     0 |   218 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |      0 |
 | D04      |     0 |     0 |     0 |    37 |     0 |     0 |     0 |     0 |     0 |     0 |      0 |
 | D05      |     0 |     0 |     0 |     0 |    27 |     0 |     0 |     0 |     0 |     0 |      0 |
 | D06      |     0 |     0 |     0 |     0 |     0 |    79 |     0 |     0 |     0 |     0 |      0 |
@@ -300,13 +305,14 @@ See Figure 7C.
 | D09      |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |   239 |     0 |      0 |
 | D10      |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |    47 |      0 |
 | D99      |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     61 |
-| PAID     |     0 |     3 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |   2728 |
+| PAID     |     0 |     1 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |     0 |   2730 |
 
 ![fig10_rule_engine_evaluation](figures/fig10_rule_engine_evaluation.png)
 
 **Figure 10. The rules reproduce the payer's exact code on 98% of history.** Panel A is the full comparison of predicted against actual codes. Panel B shows recall and precision per code, and D99 is never predicted. Panel C shows that the rules fit the newest 20% of claims almost as well as the older ones, so they are not overfitted. Nearly all the remaining misses are D99. The y-axis starts at 90%.
 
-- Common to all payers: no EVV (D01) is checked early and units > EVV (D09) beats timely filing (D03). PY03 checks authorization (D07/D08) and its contract rule (D10) before EVV units; PY01/PY02 check EVV units before authorization. Remaining misses are mostly where the authorization-balance estimate for D02 is off by one claim, which is expected because unsubmitted claims are assumed paid.
+- Common to all payers: no EVV (D01) is checked early and units > EVV (D09) beats timely filing (D03). PY03 checks authorization (D07/D08) and its contract rule (D10) before EVV units; PY01/PY02 check EVV units before authorization.
+- Apart from D99, the rules miss 1 claim: C012372 (actual PAID, predicted D02), explained in section 3a.
 
 ## 5. Train vs unsubmitted distribution shift
 
@@ -354,20 +360,20 @@ Claims by service month:
   All 14 reference an original in history; originals' codes: D07×7, D10×4, D04×3.
 - unsubmitted file service date runs to 2026-11-10; submissions run to 2027-02-17, past every auth end date (2026-11-30) – which matters only for service date, not submission.
 
-Rule-engine preview on the unsubmitted claims (first pass; it assumes earlier unsubmitted claims are paid):
+Rule-engine prediction for the unsubmitted claims (3 repeated passes; claims predicted denied use no units):
 
 |        |   PAID |   D01 |   D05 |   D03 |   D09 |   D06 |   D10 |   D02 |   D07 |   D08 |   D04 |
 |:-------|-------:|------:|------:|------:|------:|------:|------:|------:|------:|------:|------:|
-| claims |    374 |    28 |    28 |    25 |    24 |    19 |    17 |    15 |     9 |     5 |     2 |
+| claims |    377 |    28 |    28 |    25 |    24 |    18 |    17 |    13 |     9 |     5 |     2 |
 
-Predicted denial rate 31.5% vs 28.7% in history (history excluding D99: 27.1%).
+Predicted denial rate 31.0% vs 28.7% in history (history excluding D99: 27.1%).
 
 ## 6. What this means for the architecture
 
-1. **Rules first, not ML first.** The manual rules + one data-mined contract rule reproduce the payer's exact code on 98.3% of history and 99.9% once D99 is excluded. Every non-D99 code is deterministic. A 90/10 rules-versus-machine-learning split is if anything generous to ML.
+1. **Rules first, machine learning second.** The manual rules + one data-mined contract rule reproduce the payer's exact code on 98.4% of history and 99.97% once D99 is excluded. Every non-D99 code is deterministic. A 90/10 rules-versus-machine-learning split is if anything generous to ML.
 2. **No oversampling and no two-stage machine-learning model for the codes.** Classes aren't rare (min 27) and they're fully explained by rules, so oversampling would only teach a model to imitate the rule engine badly. If machine learning is used, use it for (a) a D99 / 'manual review risk' score, which these columns can't predict today (flat ~1.6%), so report it as a base rate, and (b) a residual monitor that alerts when the rule engine starts disagreeing with payer outcomes (new rule drift, like amendment 3).
 3. **Waterfall order is empirical and payer-specific** (section 4): store one ordered list per payer next to its compiled rules, not one global hierarchy.
-4. **The rule engine must track running totals on one merged timeline** (history + unsubmitted file sorted by submitted_date) for D02, D05 and D06. Scoring the unsubmitted claims on their own misses the units already used by claims submitted in between. Unsubmitted claims that the engine itself denies should not draw down auth or daily units, which needs an iterative pass.
+4. **The rule engine must track running totals on one merged timeline** (history + unsubmitted file sorted by submitted_date) for D02, D05 and D06. Scoring the unsubmitted claims on their own misses the units already used by claims submitted in between. Unsubmitted claims the engine predicts as denied must not use up authorization or daily units, so scoring repeats until predictions stop changing (3 passes here; `timeline.score_timeline`).
 5. **The rule compiler needs a 'learned rules' channel** next to the .md parser: PY03 amendment 3 lives only in remarks (manual 9.5 just says contract terms may apply). Mining denial remarks for unexplained clusters is how future undocumented payer rules will be caught, with a human approving each one before it goes live.
 6. **Cleaning is required, and small:** 9 payer aliases → 3 IDs, strip/upper codes and modifiers, two explicit date formats, drop 32 export-duplicate rows, relabel 12 D99 → D10 using remarks. Never feed `remark`, `status`, `paid_amount` into features.
 7. **Validation:** temporal split by submitted_date is still right for any learned component, but for the rule engine the main test is 'exact code on all history', with per-code precision and recall and a confusion matrix like the one in section 4. Corrected (frequency 7) claims need hand-written tests since history has none.
