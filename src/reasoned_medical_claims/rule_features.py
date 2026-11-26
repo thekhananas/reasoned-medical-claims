@@ -1,10 +1,13 @@
-"""Leakage-safe rule-trigger features derived from the payer manuals.
+"""Step 2: check every claim against each payer rule, one yes/no flag per code.
 
-Each `flag_Dxx` column is True when the claim breaks the rule that maps to
-denial code Dxx, according to the plain reading of the payer .md files.
-Stateful checks (auth drawdown, daily max, duplicates) only look at claims
-submitted *before* this one (ties broken by claim_id), so the same code can
-score unsubmitted claims without peeking at the future.
+`flag_Dxx` is True when a claim breaks the rule behind denial code Dxx, read
+plainly from the payer manuals and bulletins, plus one PY03 contract rule
+found in the denial remarks.
+Upstream: clean claims, authorizations and EVV visits from cleaning.py.
+Downstream: precedence.py picks one code from the flags; timeline.py and
+fix_engine.py call `build_features`.
+Key invariant: a claim only sees claims submitted before it (same-day ties go
+by claim_id), so unsubmitted claims are scored without looking ahead.
 """
 
 from __future__ import annotations
@@ -12,20 +15,27 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-TIMELY_FILING_DAYS = {"PY02": None, "PY03": 60}  # PY01 handled below
+TIMELY_FILING_DAYS = {"PY02": None, "PY03": 60}  # PY02 has no limit; PY01 depends on the date, see timely_limit
+# PY01 bulletin 2026-07: services from this date get 45 days to file instead of 30.
 PY01_BULLETIN_DOS = pd.Timestamp("2026-08-01")
+# PY02 notice 2026-08: weekend personal care needs modifier U3 from this date.
 PY02_WEEKEND_DOS = pd.Timestamp("2026-09-01")
+# PY02 manual: at most 32 paid units per member per day, all services combined.
 PY02_DAILY_MAX = 32
-# PY03 "contract amendment 3": bill whole hours (units % 4 == 0). Not in any
-# .md file; recovered from denial remarks. Applies by date of service.
+# PY03 "contract amendment 3": bill whole hours only (units a multiple of 4).
+# It is in no manual or bulletin. We found it in the denial remarks and dated
+# it from the data; it applies by date of service.
 PY03_AMENDMENT3_DOS = pd.Timestamp("2026-07-01")
 
 
 def evv_units_allowed(minutes: float, payer: str) -> int:
+    """Billable 15-minute units for a day's verified minutes, using the payer's rounding."""
     if np.isnan(minutes):
         return 0
     full, rem = divmod(int(minutes), 15)
-    if payer == "PY01" and rem >= 8:  # 8-minute rule
+    # PY01 uses the 8-minute rule: a leftover of 8+ minutes earns one more unit.
+    # PY02 and PY03 pay whole 15-minute units only.
+    if payer == "PY01" and rem >= 8:
         full += 1
     return full
 
@@ -47,13 +57,18 @@ def required_modifier(payer: str, service: str, dos: pd.Timestamp) -> str | None
 
 def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
                    prior: pd.DataFrame | None = None, tie_ascending: bool = True) -> pd.DataFrame:
-    """`prior` = other claims on the same timeline (with `status`), used to seed
-    auth drawdown / daily totals / duplicates. NOTE: claims_history and
-    claims_to_check interleave in submitted_date, so scoring either file needs
-    the other one on the timeline (see reports/eda_report.md, check 3)."""
+    """Return `claims` with its rule flags and the balances behind them.
+
+    `prior` holds other claims on the same timeline, each with a `status`. They are
+    not returned, but they use up authorization units, daily units and duplicate
+    keys. History and unsubmitted claims interleave in submission date, so scoring
+    either file needs the other one on the timeline (reports/eda_report.md, 3b).
+    """
     df = claims.copy()
 
-    # --- EVV: aggregate visits per patient/service/day by verification status
+    # Payers add up same-day visits, and only verified time counts as evidence of
+    # care (billing_basics.md). Keep the other statuses: the fix engine uses them
+    # to say why EVV is missing.
     ev = evv.groupby(["patient_id", "service_code", "visit_date", "verification_status"])["minutes"] \
             .sum().unstack(fill_value=np.nan)
     ev.columns = [f"evv_min_{c}" for c in ev.columns]
@@ -64,13 +79,12 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
             df[c] = np.nan
     df["evv_units_allowed"] = [evv_units_allowed(m, p) for m, p in zip(df.evv_min_verified, df.payer)]
 
-    # --- Authorization join
     a = auth.rename(columns={"patient_id": "auth_patient", "payer_id": "auth_payer",
                              "service_code": "auth_service"})
     df = df.merge(a, how="left", on="auth_id")
     df["auth_found"] = df["auth_patient"].notna()
 
-    # --- static flags
+    # Rules that depend on this claim alone.
     df["flag_D07"] = df["auth_id"].isna()
     df["flag_D08"] = df["auth_id"].notna() & (
         ~df["auth_found"]
@@ -79,8 +93,9 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
         | (df["auth_payer"] != df["payer"])
         | (df["date_of_service"] < df["start_date"])
         | (df["date_of_service"] > df["end_date"])
-    ).fillna(True)
+    ).fillna(True)   # an auth_id the authorization table doesn't know counts as invalid
     df["flag_D01"] = df["evv_min_verified"].isna()
+    # Units can only exceed verified time when there is verified time; otherwise it's D01.
     df["flag_D09"] = ~df["flag_D01"] & (df["units"] > df["evv_units_allowed"])
     df["timely_limit"] = [timely_limit(p, d) for p, d in zip(df.payer, df.date_of_service)]
     df["flag_D03"] = df["days_to_submit"] > df["timely_limit"]
@@ -90,7 +105,8 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
     df["flag_D10"] = (df["payer"] == "PY03") & (df["units"] % 4 != 0) & \
         (df["date_of_service"] >= PY03_AMENDMENT3_DOS)
 
-    # --- stateful flags, processed in submission order
+    # Rules that depend on earlier claims (D02, D05, D06). Walk the whole timeline
+    # in submission order so each claim sees only what came before it.
     hist = prior.assign(_prior=True) if prior is not None else df.iloc[0:0].assign(_prior=True)
     seq = pd.concat([hist, df.assign(_prior=False)], ignore_index=True)
     # Same-day ties break on claim_id. `tie_ascending=False` reverses that, for the tie audit.
@@ -108,13 +124,15 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
         total = units_auth.get(r.auth_id)
         rem_before.append(np.nan if total is None else total - auth_used.get(r.auth_id, 0))
         day_before.append(day_paid.get(dkey, 0))
-        # A corrected claim (frequency 7) naming the claim it replaces is not a
-        # duplicate (billing_basics.md). Anything else repeating the key is.
+        # D05 counts every earlier claim, paid or denied: billing_basics.md says a
+        # repeat is a duplicate "whatever happened to the first one". The exception
+        # is a corrected claim (frequency 7) that names the claim it replaces.
         is_correction = r.frequency_code == 7 and pd.notna(r.original_claim_id) and str(r.original_claim_id) != ""
         dup.append(key in seen and not is_correction)
         seen.add(key)
-        # Known outcome -> use it. No status -> assume paid; timeline.score_timeline
-        # passes predicted statuses for unsubmitted claims.
+        # D02 and D06 count only paid claims, because a denied claim uses no units.
+        # History claims carry their real status. Claims without one are assumed
+        # paid; timeline.score_timeline passes predicted statuses for unsubmitted claims.
         status = getattr(r, "status", None) if has_status else None
         paid = status == "paid" if isinstance(status, str) else True
         if paid:
@@ -125,9 +143,12 @@ def build_features(claims: pd.DataFrame, auth: pd.DataFrame, evv: pd.DataFrame,
     seq["day_paid_units_before"] = day_before
     seq["flag_D05"] = dup
     out = seq[~seq["_prior"]].drop(columns="_prior")
-    # Flags come back as object dtype when `prior` lacks them; ~ on a Python bool is -2, so cast first.
+    # When `prior` is given, flag columns come back as plain Python objects, padded
+    # with NaN for the prior rows. On a Python bool, ~True is -2, which counts as
+    # true, so D02 below would ignore D08. Cast to real booleans before combining.
     for col in [c for c in out.columns if c.startswith("flag_")]:
         out[col] = out[col].astype(bool)
+    # Only check the balance of an authorization that really fits this claim; D08 covers the rest.
     out["flag_D02"] = out["auth_remaining_before"].notna() & ~out["flag_D08"] & \
         (out["units"] > out["auth_remaining_before"].astype(float))
     out["flag_D06"] = (out["payer"] == "PY02") & (out["day_paid_units_before"] + out["units"] > PY02_DAILY_MAX)

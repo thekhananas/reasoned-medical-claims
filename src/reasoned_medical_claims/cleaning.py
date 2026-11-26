@@ -1,7 +1,10 @@
-"""Canonical cleaning for the Exchange4Health claims data pack.
+"""Step 1 of the pipeline: turn the raw CSV exports into clean, typed tables.
 
-Every normalization rule here was found by the raw-export audit in
-`scripts/eda_checks.py` (see reports/eda_report.md, section 2).
+Upstream: the four CSV files in the data pack, read as plain text so nothing is guessed.
+Downstream: every other module gets its data from `load_all()` and trusts it.
+Key invariant: anything unexpected (an unknown payer spelling, an unreadable date,
+a repeated claim_id) stops the run loudly instead of slipping through.
+The rules here come from the raw-export audit in reports/eda_report.md, section 2.
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ import pandas as pd
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "Resonance - graduate preparation data"
 
-# Nine raw spellings map onto three payer IDs.
+# The exports spell the three payers nine different ways.
 PAYER_ALIASES = {
     "PY01": "PY01", "NORTHWIND HP": "PY01", "NORTHWIND HEALTH PLAN": "PY01",
     "PY02": "PY02", "HARBOR MEDICAID": "PY02", "HARBOR MEDICAID PLAN": "PY02",
@@ -22,6 +25,7 @@ NULL_TOKENS = {"", "NULL", "NAN", "NONE", "N/A", "NA"}
 
 
 def _str(s: pd.Series, upper: bool = True) -> pd.Series:
+    """Trim and upper-case codes, and turn null-like text into a real missing value."""
     s = s.astype("string").str.strip()
     if upper:
         s = s.str.upper()
@@ -29,8 +33,12 @@ def _str(s: pd.Series, upper: bool = True) -> pd.Series:
 
 
 def parse_date(s: pd.Series) -> pd.Series:
-    """Exports mix ISO `YYYY-MM-DD` and US `MM/DD/YYYY`. Parse each explicitly
-    (never let pandas guess day-first) and fail loudly on anything else."""
+    """Read dates written either as 2026-06-09 or as 06/09/2026.
+
+    Each format is parsed with its exact pattern. A guessing parser could read
+    06/09 as 9 June instead of 6 September without any warning, and dates drive
+    the filing-limit and bulletin rules, so a wrong guess would mean wrong denials.
+    """
     s = _str(s)
     iso = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
     us = pd.to_datetime(s, format="%m/%d/%Y", errors="coerce")
@@ -47,7 +55,7 @@ def clean_claims(raw: pd.DataFrame) -> pd.DataFrame:
               "modifier", "original_claim_id"]:
         df[c] = _str(df[c])
     payer = _str(df["payer"])
-    df["payer_raw"] = raw["payer"]
+    df["payer_raw"] = raw["payer"]   # kept for the data-quality report
     df["payer"] = payer.map(PAYER_ALIASES)
     if df["payer"].isna().any():
         raise ValueError(f"Unknown payer spellings: {payer[df['payer'].isna()].unique()}")
@@ -67,8 +75,10 @@ def clean_claims(raw: pd.DataFrame) -> pd.DataFrame:
     if df["claim_id"].duplicated().any():
         raise ValueError("claim_id still not unique after dropping exact duplicates")
     if "denial_code" in df:
-        # Some PY03 amendment-3 denials were exported as D99 with an amendment
-        # remark. Keep the raw code, but the canonical label is D10.
+        # 12 PY03 denials were exported as D99 ("other"), but their remark names
+        # contract amendment 3, which is D10. Relabel them so D99 means only "no
+        # known reason". The remark fixes the label here and is never a model input;
+        # the exported code stays in denial_code_raw.
         df["denial_code_raw"] = df["denial_code"]
         amend = df["remark"].str.contains("amendment 3", case=False, na=False)
         df.loc[amend, "denial_code"] = "D10"
