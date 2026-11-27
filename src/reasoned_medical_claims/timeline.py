@@ -1,11 +1,12 @@
-"""Score history and unsubmitted claims on one shared timeline.
+"""Step 4: score history and unsubmitted claims together, on one timeline.
 
-The two claim files interleave in submission date and share authorizations,
-so balance rules (D02 authorization units, D06 daily units) and the duplicate
-rule (D05) must see both. Unsubmitted claims have no outcome yet, so we
-predict one: a claim the rules expect to be denied must not use up units.
-That prediction depends on the balances, which depend on the predictions,
-so we repeat until nothing changes (usually 3 passes).
+Upstream: clean tables (cleaning.py), rule flags (rule_features.py), payer orders (precedence.py).
+Downstream: predictions.csv via `predictions_frame`, the fix engine, and the EDA report.
+Key invariant: the two claim files interleave by submission date and share
+authorizations, so the balance rules (D02, D06) and duplicates (D05) must see both.
+An unsubmitted claim the rules expect to be denied uses no units. That
+prediction depends on the balances, and the balances depend on the predictions,
+so the scoring repeats until no prediction changes (3 passes on this data).
 """
 
 from __future__ import annotations
@@ -23,22 +24,31 @@ class TimelineResult:
     history: pd.DataFrame      # history claims with rule flags
     to_check: pd.DataFrame     # unsubmitted claims with rule flags and `rule_pred`
     orders: dict[str, list[str]]  # per-payer priority order learned from history
-    passes: int
+    passes: int                # how many passes it took for predictions to stop changing
 
 
 def score_timeline(history: pd.DataFrame, to_check: pd.DataFrame, auth: pd.DataFrame,
                    evv: pd.DataFrame, max_passes: int = 10,
                    tie_ascending: bool = True) -> TimelineResult:
-    status = {c: "paid" for c in to_check.claim_id}  # pass 0: assume every unsubmitted claim pays
+    """Score both files until the unsubmitted claims' predictions settle.
+
+    `tie_ascending=False` reverses the claim_id order for same-day ties; it exists
+    only for the tie audit, which showed the results don't depend on it.
+    """
+    status = {c: "paid" for c in to_check.claim_id}  # first pass: assume every unsubmitted claim pays
     for n in range(1, max_passes + 1):
         tl = pd.concat([history, to_check.assign(status=to_check.claim_id.map(status).values,
                                                  label="UNKNOWN")], ignore_index=True)
         F = build_features(tl, auth, evv, tie_ascending=tie_ascending)
         Fh = F[F.claim_id.isin(history.claim_id)].copy()
         Ft = F[F.claim_id.isin(to_check.claim_id)].copy()
+        # History's own flags shift a little as unsubmitted claims start or stop
+        # using units, so the payer orders are relearned on every pass.
         orders = derive_orders(Fh)
         Ft["rule_pred"] = predict(Ft, orders).values
-        # Ft is in submission order: map back by claim_id, never by position.
+        # build_features returns rows in submission order, not file order. Match
+        # predictions back by claim_id: matching by position once handed claims
+        # each other's outcomes.
         new = {c: ("paid" if p == "PAID" else "denied") for c, p in zip(Ft.claim_id, Ft.rule_pred)}
         if new == status:
             break

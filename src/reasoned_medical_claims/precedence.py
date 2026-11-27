@@ -1,7 +1,11 @@
-"""Empirical per-payer precedence (waterfall) for rule flags.
+"""Step 3: when a claim breaks several rules, decide which single code the payer reports.
 
-When a claim breaks several rules the payer reports one code. The order is
-learned from historical multi-flag denials (see reports/eda_report.md, §4).
+Upstream: rule flags from rule_features.py, and the codes payers really reported in history.
+Downstream: timeline.py learns and applies the orders; fix_engine.py reuses them.
+Key invariant: the order is learned per payer. One shared order cannot exist:
+PY01 and PY02 report units-over-EVV (D09) before an authorization problem, and
+PY03 does the reverse (reports/eda_report.md, section 4). Some pairs rest on
+only 2 to 6 historical claims, so treat the order as well supported, not certain.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ PAYERS = ["PY01", "PY02", "PY03"]
 
 
 def waterfall(row, order) -> str:
+    """The first broken rule in the payer's order is the code the payer reports."""
     for c in order:
         if row[f"flag_{c}"]:
             return c
@@ -23,13 +28,20 @@ def waterfall(row, order) -> str:
 
 
 def order_hits(df: pd.DataFrame, order) -> int:
+    """How many claims in `df` this order labels with exactly the right code."""
     return int((df.apply(waterfall, axis=1, order=order) == df.label).sum())
 
 
 def derive_order(df: pd.DataFrame):
-    """Net pairwise wins (Copeland), then hill-climb over moves to maximise
-    exact-code matches on the multi-flag denials in `df`.
-    Returns (order, hits, n_multi_flag_denials)."""
+    """Learn one payer's order from its claims that broke two or more rules.
+
+    First rank each code by how often the payer reported it over another rule
+    that also broke. Then try moving each code to every other position, and keep
+    any move that labels more claims correctly, until no move helps.
+    Codes that never broke together in history have no evidence either way, so
+    their relative order is a guess; it only matters if they break together later.
+    Returns (order, claims labelled correctly, claims used).
+    """
     sub = df[(df[FLAGS].sum(axis=1) >= 2) & df.label.isin(CODES)]
     net = {c: 0 for c in CODES}
     for r in sub.itertuples():
