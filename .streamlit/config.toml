@@ -1,0 +1,11 @@
+# Clinical billing workbench palette: deep spruce-teal and slate ink on cool paper stock.
+[theme]
+base = "light"
+primaryColor = "#0F6B5D"
+backgroundColor = "#F7F8FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#102A3A"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
