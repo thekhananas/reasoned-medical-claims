@@ -20,6 +20,7 @@ artifacts/
 *.zip
 *.pdf
 !reports/figures/*.pdf
+!reports/diagrams/*.pdf
 *.textClipping
 
 # OS & local secrets
