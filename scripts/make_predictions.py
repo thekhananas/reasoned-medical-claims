@@ -1,4 +1,9 @@
-"""Write predictions.csv (claim_id,status,denial_code) for every claim in claims_to_check.csv.
+"""Entry point: write predictions.csv, the file the data README asks for.
+
+Upstream: timeline.score_timeline over the clean data from cleaning.load_all.
+Downstream: predictions.csv at the repo root (claim_id,status,denial_code).
+Key invariant: predictions describe the claims exactly as they stand, before any
+fix, with one row per claim in claims_to_check.csv, matched by claim_id.
 
     uv run python scripts/make_predictions.py
 """

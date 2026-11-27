@@ -1,4 +1,8 @@
-"""Build the agency worklist for the unsubmitted claims and print verification output.
+"""Entry point: build the agency worklist and print the checks a reviewer needs.
+
+Upstream: fix_engine.build_fix_plan over the clean data from cleaning.load_all.
+Downstream: reports/worklist/agency_worklist.csv and worklist_summary.md.
+Key invariant: this script only reports; every decision lives in fix_engine.py.
 
     uv run python scripts/run_fix_engine.py
 """
@@ -36,6 +40,7 @@ print(f"batch-level: {(edited.batch_status == 'PAID').sum()} of {len(edited)} ed
 if len(plan.collisions):
     print(plan.collisions.to_string(index=False))
 
+# Two known fixes (C021766, C021797) and both sides of the batch collision (C019627 hurts C019010).
 for cid in ["C021766", "C021797", "C019627", "C019010"]:
     r = wl[wl.claim_id == cid].iloc[0]
     print(f"\n=== {cid} ({r.payer} {r.service_code}, {r.units} units, ${r.billed_amount:.2f}) ===")

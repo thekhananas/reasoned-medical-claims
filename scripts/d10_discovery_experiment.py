@@ -1,8 +1,13 @@
-"""Could a shallow tree have found PY03 'amendment 3' (D10) without being told?
+"""Experiment: could a shallow tree have found PY03 'amendment 3' (D10) without being told?
 
-Hold D10 out of the rule engine, take the claims the remaining rules call PAID,
-and ask a depth-3 tree which of them were actually denied. Features are claim
-fields only; nothing from adjudication (remark, status, paid_amount) is used.
+Switch the D10 rule off, take the claims the remaining rules call PAID, and ask a
+depth-3 tree which of them were actually denied.
+Upstream: the scored history from timeline.py.
+Downstream: printed tree rules and precision/recall; nothing in the pipeline uses it.
+Key invariant: the tree sees claim fields only. Adjudication fields (remark, status,
+paid_amount) are never features; the real outcome is only the target.
+Caveats: precision and recall are measured on the same claims the tree was fit on,
+and the D10 labels include the 12 that cleaning.py relabels from remarks.
 
     uv run python scripts/d10_discovery_experiment.py
 """
