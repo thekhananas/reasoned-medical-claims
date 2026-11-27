@@ -1,4 +1,9 @@
-"""Fix engine: turn predicted denials on unsubmitted claims into an agency worklist.
+"""Step 5: turn predicted denials on unsubmitted claims into an agency worklist.
+
+Upstream: the scored timeline (timeline.py), plus clean authorizations and EVV visits.
+Downstream: reports/worklist/ (CSV + Markdown summary) via scripts/run_fix_engine.py.
+Key invariant: money only counts as recoverable through an edit that passes all
+ten rules on its own claim AND still passes when every edit is applied together.
 
 For every unsubmitted claim the rules predict as denied, this module works out:
 
@@ -12,12 +17,17 @@ For every unsubmitted claim the rules predict as denied, this module works out:
 - `proposed_edits`, `options`, `dollars_at_risk`, `dollars_recoverable`
 
 A claim takes the strictest tier among its violations, because every violation
-must be cleared before it pays. Every proposed edit is then checked twice:
+must be cleared before it pays. A HARD_STOP gets no edits or fix advice at all:
+nothing on the claim can make it payable, so advice would only waste a biller's time.
 
-1. Claim level: the edited claim is re-run through all ten rules at its own
-   place in the timeline. An edit that does not clear the claim is escalated.
+Every proposed edit is checked twice, because each check misses something the
+other one sees:
+1. Claim level: the edited claim is re-run through all ten rules at its own place
+   in the timeline. This proves the edit fixes that claim, but it assumes every
+   other claim stays as it is. An edit that fails here goes to a person instead.
 2. Batch level: all edits are applied together and the whole timeline is
-   re-scored, to catch rescued claims that use up units a later claim needed.
+   re-scored. A rescued claim now uses authorization or daily units, which can
+   leave too few for a later claim. Only this run can see that.
 """
 
 from __future__ import annotations
@@ -57,26 +67,28 @@ def _money(x: float) -> str:
 
 
 class _Context:
-    """Everything the per-claim logic needs: balances, outcomes, rates, EVV."""
+    """Lookups shared by every claim's plan: outcomes, balances, rates, and a timeline to re-check edits against."""
 
     def __init__(self, H, T, A, E, tl: TimelineResult):
         self.H, self.T, self.A, self.E, self.tl = H, T, A, E, tl
         self.F = tl.to_check.set_index("claim_id")
+        # Each service code has one rate in the data (billed_amount = units x rate).
         self.rate = H.groupby("service_code").implied_rate.agg(lambda s: s.mode().iloc[0]).to_dict()
         pred = dict(zip(tl.to_check.claim_id, tl.to_check.rule_pred))
         # Outcome of every claim on the timeline: real for history, predicted for unsubmitted.
         self.outcome = {**dict(zip(H.claim_id, H.label)), **pred}
-        # Claims that use up authorization units: paid history + predicted-paid unsubmitted.
         both = pd.concat([H, T], ignore_index=True)
         both["outcome"] = both.claim_id.map(self.outcome)
         self.both = both
         self.history_ids = set(H.claim_id)
         # (patient, service, date) already billed by some claim: used to keep EVV hints from creating duplicates.
         self.billed_keys = set(zip(both.patient_id, both.service_code, both.date_of_service))
+        # Claims that use up authorization units: paid history plus unsubmitted claims predicted to pay.
         self.drawers = both[(both.outcome == "PAID") & both.auth_id.notna()][
             ["auth_id", "submitted_date", "claim_id", "units"]]
         self.auth_total = dict(zip(A.auth_id, A.units_authorized))
-        # Prior timeline for single-claim re-checks: real statuses + predicted statuses.
+        # Every claim with its real or predicted status, so one edited claim can be
+        # re-checked at its own place in the timeline.
         self.prior = pd.concat([
             H.assign(status=H.status),
             T.assign(status=T.claim_id.map(lambda c: "paid" if pred[c] == "PAID" else "denied"),
@@ -93,6 +105,7 @@ class _Context:
         return float(total - d.loc[before & (d.claim_id != claim_id), "units"].sum())
 
     def candidate_auths(self, c) -> pd.DataFrame:
+        """Authorizations that fit this claim's patient, payer, service and date, with units left."""
         A = self.A
         m = A[(A.patient_id == c.patient_id) & (A.payer_id == c.payer) & (A.service_code == c.service_code)
               & (A.start_date <= c.date_of_service) & (A.end_date >= c.date_of_service)].copy()
@@ -112,7 +125,11 @@ class _Context:
         return orig, self.outcome[orig]
 
     def recheck(self, claim: pd.Series) -> tuple[str, list[str]]:
-        """Run all ten rules on one (edited) claim at its place in the timeline."""
+        """Run all ten rules on one edited claim at its own place in the timeline.
+
+        Every other claim keeps its current outcome, so this cannot see what other
+        edits do to the balances. The batch run in build_fix_plan covers that.
+        """
         one = pd.DataFrame([claim[BASE_COLS]])
         prior = self.prior[self.prior.claim_id != claim.claim_id]
         f = build_features(one, self.A, self.E, prior=prior)
@@ -121,6 +138,7 @@ class _Context:
 
 
 def _plan_claim(cx: _Context, c: pd.Series) -> dict:
+    """Work out one unsubmitted claim's tier, edits, advice and dollars."""
     f = cx.F.loc[c.claim_id]
     order = cx.tl.orders[c.payer]
     active = [code for code in order if bool(f[f"flag_{code}"])]
@@ -136,15 +154,16 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
     stops, fixes = [], []   # stops explain why a claim can't be billed; fixes are actions to take
     rate = cx.rate[c.service_code]
 
-    # ---- D03: past the filing limit. Nothing on the claim can change that.
+    # D03: past the filing limit. Nothing on the claim can change that.
     if "D03" in active:
         lim = timely_limit(c.payer, c.date_of_service)
         tiers.append("HARD_STOP")
         stops.append(f"D03: submitted {int(c.days_to_submit)} days after the date of service; "
                      f"{c.payer} accepts claims up to {int(lim)} days. The payer will not pay it.")
 
-    # ---- D05: duplicate. Recoverable only as a corrected claim, and only if the
-    # original was already adjudicated, was denied, and this claim is still in time.
+    # D05: duplicate. Recoverable only as a corrected claim, and only if the original
+    # was already adjudicated, was denied, and this claim is still within the filing limit.
+    # If the original is another unsubmitted claim, the fix belongs on that claim instead.
     if "D05" in active:
         orig, o_out = cx.original_of(c)
         if orig is None:
@@ -173,9 +192,9 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
             edits["original_claim_id"] = orig
             fixes.append(f"D05: duplicate of {orig}, which was denied ({o_out}). Resubmit this as a corrected claim: "
                          f"frequency_code 7, original_claim_id {orig}.")
-    hard = "HARD_STOP" in tiers
+    hard = "HARD_STOP" in tiers   # from here on, a hard stop gets no fix advice
 
-    # ---- D01: no verified EVV visit
+    # D01: the EVV record has to be fixed by a person, outside the claim, so this is a hold.
     if "D01" in active and not hard:
         tiers.append("WORKFLOW_HOLD")
         if pd.notna(f.evv_min_manual_edit_pending):
@@ -196,7 +215,8 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
             fixes.append("D01: no visit record exists for this patient, service and date. Check whether the "
                          f"claim has the wrong date or service code{hint}.")
 
-    # ---- authorization: missing (D07) or wrong (D08)
+    # D07/D08: attach an authorization automatically only when exactly one fits.
+    # A choice between several is a human decision.
     auth_id = c.auth_id if pd.notna(c.auth_id) else None
     if ("D07" in active or "D08" in active) and not hard:
         cand = cx.candidate_auths(c)
@@ -219,14 +239,17 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
             fixes.append(f"{code}: {len(cand)} authorizations could cover this claim; choose one: " + ", ".join(
                 f"{a.auth_id} ({int(a.remaining)} units left)" for a in cand.itertuples()) + ".")
 
-    # ---- modifier (D04)
+    # D04: the required modifier follows from payer, service and date, so setting it loses nothing.
     if "D04" in active and not hard:
         edits["modifier"] = f.required_modifier
         tiers.append("AUTO_FIX")
         why = "weekend personal care from 1 Sep 2026" if f.required_modifier == "U3" else "personal care"
         fixes.append(f"D04: set modifier {f.required_modifier} ({c.payer} rule for {why}).")
 
-    # ---- units: EVV time (D09), whole hours (D10), authorization balance (D02), daily cap (D06)
+    # Units (D02, D06, D09, D10): a claim can bill no more than the tightest of
+    # verified EVV time, the authorization balance and PY02's daily cap, in whole
+    # hours for PY03 from July. This also runs when a newly attached authorization
+    # has fewer units left than the claim bills. Any cut bills less, so it needs approval.
     if not hard and (auth_id is not None or UNIT_RULES & set(active)):
         evv_cap = float(f.evv_units_allowed) if pd.notna(f.evv_min_verified) else math.inf
         auth_cap = cx.auth_remaining(auth_id, c.submitted_date, c.claim_id) if auth_id else math.inf
@@ -234,7 +257,7 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
         day_cap = PY02_DAILY_MAX - day_used if c.payer == "PY02" else math.inf
         whole_hours = c.payer == "PY03" and c.date_of_service >= PY03_AMENDMENT3_DOS
 
-        def billable(limit: float) -> int:
+        def billable(limit: float) -> int:   # cap at `limit`, in whole hours where PY03 requires them
             x = min(float(c.units), limit)
             return int((x // 4) * 4) if whole_hours else int(x)
 
@@ -255,6 +278,8 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
                 day_note = ("D06: this claim alone is over PY02's 32-unit daily cap for a member." if day_used == 0
                             else f"D06: {int(day_used)} units are already paid for this member that day; "
                                  "PY02 allows 32.")
+            # Nothing fits. If only the authorization is short, an extension can save
+            # the claim; any other limit leaves nothing to bill.
             if cap <= 0:
                 if binding == "authorization balance" and target > 0:
                     tiers.append("WORKFLOW_HOLD")
@@ -280,7 +305,9 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
                 elif binding == "EVV-verified time":
                     alt = (f"review the EVV record ({f.evv_min_verified:.0f} verified minutes). If time is missing, "
                            "correct it; the edit stays pending until the aggregator accepts it.")
-                if alt and cap < 0.5 * c.units:   # deep write-down: lead with the option that keeps the money
+                # A cut that keeps less than half the units throws away more money than it
+                # saves, so lead with the option that keeps the full amount.
+                if alt and cap < 0.5 * c.units:
                     fixes += [f"Recommended: {alt}", f"Fallback: {write_down}"]
                 else:
                     fixes.append(f"Units: {write_down}")
@@ -292,10 +319,11 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
     tier = max(tiers, key=SEVERITY.get) if tiers else "WORKFLOW_HOLD"
     if not tiers:
         fixes.append(f"{f.rule_pred}: no automatic fix is defined; review manually.")
-    if tier == "HARD_STOP":      # never mix fix advice into a claim that cannot be billed
+    if tier == "HARD_STOP":      # a unit limit of zero can also make a hard stop, after advice was written
         edits, fixes = {}, []
 
-    # ---- claim-level counterfactual
+    # Check 1 (claim level): an edit that doesn't clear the claim is not a fix,
+    # so the claim goes to a person instead.
     cf_status, cf_fired = "not attempted", []
     if tier in EDIT_TIERS:
         edited = c.copy()
@@ -316,12 +344,13 @@ def _plan_claim(cx: _Context, c: pd.Series) -> dict:
 
 def build_fix_plan(H: pd.DataFrame, T: pd.DataFrame, A: pd.DataFrame, E: pd.DataFrame,
                    timeline: TimelineResult | None = None) -> FixPlan:
+    """Plan every unsubmitted claim, then re-score the timeline with all edits applied at once."""
     tl = timeline or score_timeline(H, T, A, E)
     cx = _Context(H, T, A, E, tl)
     rows = [_plan_claim(cx, c) for _, c in T.iterrows()]
     wl = pd.DataFrame(rows)
 
-    # ---- batch-level counterfactual: apply every edit at once, re-score the timeline
+    # Check 2 (batch level): apply every edit at once and re-score the whole timeline.
     T2 = T.copy().set_index("claim_id")
     for r in wl[wl.action_tier.isin(EDIT_TIERS)].itertuples():
         for k, v in r.proposed_edits.items():
@@ -331,6 +360,8 @@ def build_fix_plan(H: pd.DataFrame, T: pd.DataFrame, A: pd.DataFrame, E: pd.Data
     after = dict(zip(batch.to_check.claim_id, batch.to_check.rule_pred))
     wl["batch_status"] = wl.claim_id.map(after)
     before = dict(zip(tl.to_check.claim_id, tl.to_check.rule_pred))
+    # A collision is a claim the batch newly pushes into D02/D06, or an edited claim
+    # whose own fix no longer holds once the other fixes use the units first.
     hurt = wl[wl.batch_status.isin(["D02", "D06"]) &
               ((wl.claim_id.map(before) != wl.batch_status) | (wl.action_tier.isin(EDIT_TIERS)))]
     collisions = hurt[["claim_id", "payer", "patient_id", "units", "action_tier", "predicted_payer_code",
@@ -404,6 +435,7 @@ def recovery_totals(plan: FixPlan) -> dict:
 
 
 def summarise(plan: FixPlan) -> pd.DataFrame:
+    """Claims, billed, at-risk and recoverable dollars per tier, with a total row."""
     wl = plan.worklist
     s = wl.groupby("action_tier").agg(claims=("claim_id", "count"), billed=("billed_amount", "sum"),
                                       at_risk=("dollars_at_risk", "sum"),
@@ -414,7 +446,9 @@ def summarise(plan: FixPlan) -> pd.DataFrame:
 
 
 def export_worklist(plan: FixPlan, out_dir: Path) -> tuple[Path, Path]:
+    """Write the agency worklist CSV and its Markdown summary."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Every claim that needs action, including clean claims another claim's fix would hurt.
     keep = (plan.worklist.action_tier != "CLEAN") | plan.worklist.batch_collision
     wl = plan.worklist[keep].sort_values(
         ["dollars_recoverable", "dollars_at_risk"], ascending=False).copy()
