@@ -137,6 +137,12 @@ class _Context:
         return predict(f, self.tl.orders).iloc[0], fired
 
 
+def claim_checker(H: pd.DataFrame, T: pd.DataFrame, A: pd.DataFrame, E: pd.DataFrame,
+                  timeline: TimelineResult) -> _Context:
+    """The same lookups the fix engine uses, for re-checking hand-edited claims (app.py)."""
+    return _Context(H, T, A, E, timeline)
+
+
 def _plan_claim(cx: _Context, c: pd.Series) -> dict:
     """Work out one unsubmitted claim's tier, edits, advice and dollars."""
     f = cx.F.loc[c.claim_id]
@@ -445,9 +451,8 @@ def summarise(plan: FixPlan) -> pd.DataFrame:
     return s.round(2)
 
 
-def export_worklist(plan: FixPlan, out_dir: Path) -> tuple[Path, Path]:
-    """Write the agency worklist CSV and its Markdown summary."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+def export_frame(plan: FixPlan) -> pd.DataFrame:
+    """The worklist exactly as written to agency_worklist.csv (app.py offers the same rows)."""
     # Every claim that needs action, including clean claims another claim's fix would hurt.
     keep = (plan.worklist.action_tier != "CLEAN") | plan.worklist.batch_collision
     wl = plan.worklist[keep].sort_values(
@@ -456,8 +461,14 @@ def export_worklist(plan: FixPlan, out_dir: Path) -> tuple[Path, Path]:
     wl["proposed_edits"] = wl.proposed_edits.map(lambda d: json.dumps(d, default=str) if d else "")
     wl["options"] = wl.options.map(lambda o: " / ".join(o))
     wl["harms_claims"] = wl.harms_claims.map(lambda v: "|".join(v))
+    return wl
+
+
+def export_worklist(plan: FixPlan, out_dir: Path) -> tuple[Path, Path]:
+    """Write the agency worklist CSV and its Markdown summary."""
+    out_dir.mkdir(parents=True, exist_ok=True)
     csv = out_dir / "agency_worklist.csv"
-    wl.to_csv(csv, index=False)
+    export_frame(plan).to_csv(csv, index=False)
 
     s = summarise(plan)
     tot = recovery_totals(plan)
